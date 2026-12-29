@@ -1,0 +1,156 @@
+name: Build and Update Helm Chart
+
+on:
+  push:
+    tags:
+      - 'dev-v*'
+
+permissions:
+  contents: read
+
+jobs:
+
+  # Job 1: Собираем Docker Image и публикуем его в GHCR
+  build-and-push:
+    name: Build and Push Docker Image
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      image_name: ${{ steps.image.outputs.name }}
+      image_tag: ${{ steps.image.outputs.tag }}
+
+    steps:
+
+      - name: Checkout application repository
+        uses: actions/checkout@v7
+
+      - name: Prepare image name and tag
+        id: image
+        shell: bash
+        run: |
+          IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
+          IMAGE_TAG="${GITHUB_REF_NAME}"
+
+          echo "name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+
+          echo "Image: ${IMAGE_NAME}:${IMAGE_TAG}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}
+          build-args: |
+            APP_VERSION=${{ steps.image.outputs.tag }}
+
+  # Job 2: Обновляем image.tag во втором Git-репозитории
+  update-helm-chart:
+    name: Update Helm Chart
+    runs-on: ubuntu-latest
+
+    needs: build-and-push
+
+    permissions:
+      contents: read
+
+    steps:
+
+      - name: Checkout Helm Chart repository
+        uses: actions/checkout@v7
+        with:
+          repository: aliaksandrtroyanovski-code/argocd-demo-chart
+          ref: main
+          token: ${{ secrets.CHART_REPO_TOKEN }}
+          path: chart-repo
+
+      - name: Update image tag in values.yaml
+        working-directory: chart-repo
+        env:
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path("values.yaml")
+
+          if not path.exists():
+              raise SystemExit("ERROR: values.yaml does not exist")
+
+          lines = path.read_text().splitlines()
+
+          image_start = None
+
+          # Ищем image: на верхнем уровне YAML
+          for i, line in enumerate(lines):
+              if line == "image:":
+                  image_start = i
+                  break
+
+          if image_start is None:
+              raise SystemExit("ERROR: top-level image: section not found")
+
+          # Ищем tag внутри секции image
+          tag_updated = False
+
+          for i in range(image_start + 1, len(lines)):
+              line = lines[i]
+
+              if line.strip():
+                  indentation = len(line) - len(line.lstrip())
+
+                  # Закончилась секция image
+                  if indentation == 0:
+                      break
+
+              match = re.match(r'^(\s*tag:\s*).*$', line)
+
+              if match:
+                  lines[i] = match.group(1) + f'"{os.environ["IMAGE_TAG"]}"'
+                  tag_updated = True
+                  break
+
+          if not tag_updated:
+              raise SystemExit("ERROR: image.tag not found in values.yaml")
+
+          path.write_text("\n".join(lines) + "\n")
+
+          print(f"Updated image tag to {os.environ['IMAGE_TAG']}")
+          PY
+
+      - name: Commit and Push Changes
+        working-directory: chart-repo
+        env:
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add values.yaml
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+
+          git commit -m "chore: update image tag to ${IMAGE_TAG}"
+
+          git push origin HEAD:main
+
